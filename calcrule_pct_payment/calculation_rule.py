@@ -112,23 +112,56 @@ class PctPaymentCalculationRule(AbsStrategy):
         reference_date = end_date or start_date or date.today()
 
         beneficiaries = beneficiaries.select_related("group").prefetch_related("group__groupindividuals__individual")
+        uncollected = cls.uncollected(payment_plan, payment_cycle, payroll)
+        carried = []
         for beneficiary in beneficiaries:
             breakdown = cls.household_breakdown(
                 beneficiary,
                 params,
                 reference_date=reference_date,
             )
+            if cls.add_uncollected(breakdown, uncollected.get(beneficiary.id)):
+                carried.append(uncollected[beneficiary.id])
             cls.run_convert(
                 payment_plan,
                 group=beneficiary,
-                amount=Decimal(str(breakdown["capped_total"])),
+                amount=Decimal(str(breakdown.get("benefit_total", breakdown["capped_total"]))),
                 user=user,
                 end_date=end_date,
                 payment_cycle=payment_cycle,
                 payroll=payroll,
                 breakdown=breakdown,
             )
+        cls.mark_uncollected(carried, payroll, payment_cycle)
         return "Calculation and transformation into bills completed successfully."
+
+    @classmethod
+    def uncollected(cls, payment_plan, payment_cycle, payroll):
+        """Last window's withdrawn, unpaid payments per beneficiary (tasaf_payment.carryover); {} without it."""
+        try:
+            from tasaf_payment.carryover import uncollected_by_beneficiary
+        except ImportError:
+            return {}
+        return uncollected_by_beneficiary(payment_cycle, payment_plan.benefit_plan_id, payroll)
+
+    @classmethod
+    def add_uncollected(cls, breakdown, carry):
+        """Its own line, outside the household cap; the benefit = capped total + uncollected."""
+        if not carry or carry["amount"] <= 0:
+            return False
+        breakdown["uncollected_amount"] = cls._to_json_number(carry["amount"])
+        breakdown["uncollected_from"] = carry["from"]
+        breakdown["benefit_total"] = cls._to_json_number(cls._as_decimal(breakdown["capped_total"]) + carry["amount"])
+        return True
+
+    @classmethod
+    def mark_uncollected(cls, carried, payroll, payment_cycle):
+        if not carried:
+            return
+        from tasaf_payment.carryover import mark_carried
+        count = mark_carried(carried, payroll, payment_cycle)
+        logger.info("pct payment: %d withdrawn payment(s) of the previous window carried into payroll %s",
+                    count, getattr(payroll, "id", None))
 
     @classmethod
     def convert(cls, payment_plan, **kwargs):
@@ -274,10 +307,14 @@ class PctPaymentCalculationRule(AbsStrategy):
             amount = cls._as_decimal(breakdown.get(amount_key) or 0)
             people = int(breakdown.get(people_key) or 0) if people_key else int(amount > 0)
             lines.append({"code": code, "label": label, "amount": amount, "people": people})
+        uncollected = cls._as_decimal(breakdown.get("uncollected_amount") or 0)
+        if uncollected:
+            lines.append({"code": "UNCOLLECTED", "label": "Uncollected previous window",
+                          "amount": uncollected, "people": 1})
         return {
             "lines": lines,
-            "components_total": cls._as_decimal(breakdown.get("raw_total") or 0),
-            "benefit_total": cls._as_decimal(breakdown.get("capped_total") or 0),
+            "components_total": cls._as_decimal(breakdown.get("raw_total") or 0) + uncollected,
+            "benefit_total": cls._as_decimal(breakdown.get("capped_total") or 0) + uncollected,
         }
 
     @classmethod
